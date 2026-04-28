@@ -13,10 +13,14 @@ and the reaper thread.
 
 Phase 3 adds: per-container log reader thread, GET /containers/{id}/logs,
 chunked-transfer follow mode (?follow=1).
+
+Phase 4 adds: HTTP upgrade (101) for attach and exec, bidirectional raw
+socket stream, per-container attach subscriber queues.
 """
 
 import json
 import os
+import queue
 import signal
 import socket
 import socketserver
@@ -62,6 +66,11 @@ class Container:
     log_cond:   threading.Condition = field(default_factory=threading.Condition)
     log_closed: bool                = False   # True once stdout pipe reaches EOF
 
+    # Phase 4: attach subscribers.  Each attached client gets one Queue[str|None].
+    # _log_reader fans output into every queue; None is the EOF sentinel.
+    # Protected by log_cond (same lock as the other log fields).
+    _attach_subs: list = field(default_factory=list)
+
     def to_dict(self) -> dict:
         return {
             "id":         self.id,
@@ -100,10 +109,14 @@ def _log_reader(c: Container, proc: subprocess.Popen):
             with c.log_cond:
                 c.stdout_log.append(line)
                 c.log_cond.notify_all()
+                for q in c._attach_subs:   # fan out to any attached clients
+                    q.put(line)
     finally:
         with c.log_cond:
             c.log_closed = True
             c.log_cond.notify_all()
+            for q in c._attach_subs:       # signal EOF to attached clients
+                q.put(None)
 
 
 def _launch(c: Container):
@@ -119,6 +132,7 @@ def _launch(c: Container):
     """
     proc = subprocess.Popen(
         c.cmd,
+        stdin=subprocess.PIPE,     # writable so attach can forward client input
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,  # merge stderr into stdout
     )
@@ -217,7 +231,10 @@ class OrchestratorHandler(BaseHTTPRequestHandler):
             self._logs(parts[1], follow="follow" in qs)
             return
 
-        # TODO Phase 4: elif parts[2]=="attach": HTTP upgrade to raw stream
+        elif len(parts) == 3 and parts[0] == "containers" and parts[2] == "attach":
+            # _attach manages its own response (HTTP upgrade + raw stream)
+            self._attach(parts[1])
+            return
 
         else:
             status, result = 404, {"error": f"no route for GET {self.path}"}
@@ -248,7 +265,10 @@ class OrchestratorHandler(BaseHTTPRequestHandler):
         elif len(parts) == 3 and parts[0] == "containers" and parts[2] == "unpause":
             status, result = self._unpause(parts[1])
 
-        # TODO Phase 4: elif parts[2]=="exec": launch new proc inside container env
+        elif len(parts) == 3 and parts[0] == "containers" and parts[2] == "exec":
+            # _exec manages its own response (HTTP upgrade + raw stream)
+            self._exec(parts[1])
+            return
 
         else:
             status, result = 404, {"error": f"no route for POST {self.path}"}
@@ -502,6 +522,168 @@ class OrchestratorHandler(BaseHTTPRequestHandler):
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
             pass
+
+    def _attach(self, id_or_name: str):
+        """
+        GET /containers/{id}/attach — HTTP upgrade to bidirectional raw stream.
+
+        After the 101 handshake the socket carries two independent byte streams:
+          client → daemon → proc.stdin   (keystrokes / input)
+          proc.stdout → daemon → client  (output, via the attach-subscriber queue)
+
+        Output goes through the _attach_subs queue rather than reading
+        proc.stdout directly, so this handler never races with _log_reader
+        (they both hold log_cond while touching the queue list).
+
+        The input direction runs in its own daemon thread so both directions
+        can proceed concurrently without blocking each other.
+        """
+        with self.server.lock:
+            c = self._resolve(id_or_name)
+            if c is None:
+                return self._json(404, {"error": f"not found: {id_or_name}"})
+            if c.state != State.RUNNING:
+                return self._json(409, {"error": f"container is {c.state.value}, not running"})
+
+        # Tell BaseHTTPRequestHandler.handle() not to read another request
+        # from this socket after we return — the connection is no longer HTTP.
+        self.close_connection = True
+
+        self.send_response(101, "Switching Protocols")
+        self.send_header("Upgrade", "tcp")
+        self.send_header("Connection", "Upgrade")
+        self.end_headers()
+        self.wfile.flush()
+
+        sock = self.connection
+        sub  = queue.Queue()
+
+        # Register subscriber.  log_cond protects _attach_subs (same lock
+        # used by _log_reader when it writes to the queues).
+        with c.log_cond:
+            c._attach_subs.append(sub)
+
+        def forward_input():
+            """Relay raw bytes from the client socket into the container's stdin."""
+            try:
+                while True:
+                    data = sock.recv(4096)
+                    if not data:
+                        break
+                    if c.proc and c.proc.stdin:
+                        c.proc.stdin.write(data)
+                        c.proc.stdin.flush()
+            except OSError:
+                pass
+            finally:
+                # Wake the output loop so it can exit even if the process
+                # is still running (client disconnected intentionally).
+                sub.put(None)
+
+        threading.Thread(target=forward_input, daemon=True).start()
+
+        try:
+            while True:
+                try:
+                    item = sub.get(timeout=1.0)
+                except queue.Empty:
+                    # No output for 1 s.  Loop and wait again, unless the
+                    # process has already exited and nothing more will arrive.
+                    if c.log_closed:
+                        break
+                    continue
+
+                if item is None:   # sentinel: process exited or client closed
+                    break
+
+                try:
+                    sock.sendall((item + "\n").encode())
+                except (BrokenPipeError, ConnectionResetError):
+                    break
+        finally:
+            with c.log_cond:
+                try:
+                    c._attach_subs.remove(sub)
+                except ValueError:
+                    pass
+
+    def _exec(self, id_or_name: str):
+        """
+        POST /containers/{id}/exec — spawn a new process and stream its I/O.
+
+        Unlike attach, exec starts a fresh process (not the container's main
+        process).  It reads stdout directly from the exec'd process's PIPE
+        rather than going through _attach_subs, because this process isn't
+        tracked in the registry and has no log reader thread of its own.
+
+        The exec'd process is killed when the client disconnects.
+        """
+        body = self._read_json()
+        cmd  = body.get("cmd", [])
+        if not cmd:
+            return self._json(400, {"error": "'cmd' is required"})
+
+        with self.server.lock:
+            c = self._resolve(id_or_name)
+            if c is None:
+                return self._json(404, {"error": f"not found: {id_or_name}"})
+            if c.state != State.RUNNING:
+                return self._json(409, {"error": f"container is {c.state.value}, not running"})
+
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+        except FileNotFoundError:
+            return self._json(404, {"error": f"executable not found: {cmd[0]}"})
+
+        self.close_connection = True
+
+        self.send_response(101, "Switching Protocols")
+        self.send_header("Upgrade", "tcp")
+        self.send_header("Connection", "Upgrade")
+        self.end_headers()
+        self.wfile.flush()
+
+        sock = self.connection
+
+        def forward_input():
+            """Relay raw bytes from the client socket into the exec'd stdin."""
+            try:
+                while True:
+                    data = sock.recv(4096)
+                    if not data:
+                        break
+                    proc.stdin.write(data)
+                    proc.stdin.flush()
+            except OSError:
+                pass
+            finally:
+                try:
+                    proc.stdin.close()   # send EOF to the exec'd process
+                except OSError:
+                    pass
+
+        threading.Thread(target=forward_input, daemon=True).start()
+
+        # Read the exec'd process's stdout and relay it to the client.
+        # Unlike attach, we read the PIPE directly — no log buffer needed
+        # because exec sessions are ephemeral.
+        try:
+            for raw in proc.stdout:
+                sock.sendall(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
 
     # ------------------------------------------------------------------
     # Shared utilities

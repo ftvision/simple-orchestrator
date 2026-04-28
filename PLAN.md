@@ -198,11 +198,11 @@ For `attach`: after the 101 response, use `select.select()` on
 - [x] `GET /containers/{id}/logs`
 - [x] `orchestrate logs` command
 
-### Phase 4 — Attach & exec
-- [ ] HTTP upgrade in server
-- [ ] Bidirectional raw stream
-- [ ] `orchestrate attach` raw I/O loop
-- [ ] `exec` endpoint + command
+### Phase 4 — Attach & exec ✓
+- [x] HTTP upgrade in server
+- [x] Bidirectional raw stream
+- [x] `orchestrate attach` raw I/O loop
+- [x] `exec` endpoint + command
 
 ### Phase 5 — Polish
 - [ ] `pause`/`unpause`

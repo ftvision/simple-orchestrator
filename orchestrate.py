@@ -11,6 +11,7 @@ is unchanged stdlib code.
 
 Phase 2 adds: ps, run, create, start, stop, rm, inspect.
 Phase 3 adds: logs, logs -f (chunked stream via readline()).
+Phase 4 adds: attach, exec (HTTP upgrade to raw bidirectional socket).
 """
 
 import argparse
@@ -274,8 +275,129 @@ def cmd_unpause(args):
         sys.exit(1)
 
 
-# TODO Phase 4: cmd_attach — HTTP upgrade to raw bidirectional stream
-# TODO Phase 4: cmd_exec   — POST /containers/{id}/exec + attach stream
+def _upgrade_and_stream(method: str, path: str, body: dict | None = None):
+    """
+    Send an HTTP request with Upgrade: tcp, confirm 101, then enter raw I/O.
+    Used by both `attach` and `exec`.
+
+    We bypass UnixHTTPConnection / http.client here because http.client
+    buffers the socket internally.  If it reads ahead past the response
+    headers it would silently discard the first bytes of the raw stream.
+    Instead we send the request manually and control exactly how much we
+    read before handing the socket to the I/O loop.
+
+    After the 101, if stdin is a TTY it is put into raw mode so interactive
+    programs receive keystrokes immediately rather than line-buffered input.
+    Ctrl-C is forwarded to the remote process as the byte 0x03 instead of
+    raising KeyboardInterrupt locally — exit by closing stdin (Ctrl-D) or
+    waiting for the remote process to finish.
+    """
+    import select as sel
+
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.connect(SOCKET_PATH)
+    except (ConnectionRefusedError, FileNotFoundError):
+        print(f"error: daemon not running (no socket at {SOCKET_PATH})", file=sys.stderr)
+        sys.exit(1)
+
+    # Build the HTTP request as raw bytes.  We include the Upgrade headers
+    # so the daemon knows to switch protocols after sending 101.
+    hdrs = "Upgrade: tcp\r\nConnection: Upgrade\r\n"
+    body_bytes = b""
+    if body is not None:
+        body_bytes = json.dumps(body).encode()
+        hdrs += f"Content-Type: application/json\r\nContent-Length: {len(body_bytes)}\r\n"
+
+    raw_request = (
+        f"{method} {path} HTTP/1.1\r\nHost: localhost\r\n{hdrs}\r\n"
+    ).encode() + body_bytes
+    sock.sendall(raw_request)
+
+    # Read bytes until we have the complete response headers (\r\n\r\n).
+    # On a local Unix socket this arrives in one or two recvs at most.
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            print("error: connection closed before upgrade", file=sys.stderr)
+            sys.exit(1)
+        buf += chunk
+
+    status_line = buf.split(b"\r\n")[0]
+    header_end  = buf.index(b"\r\n\r\n") + 4
+
+    if b"101" not in status_line:
+        try:
+            data = json.loads(buf[header_end:])
+            print(f"error: {_err(data)}", file=sys.stderr)
+        except Exception:
+            print(f"error: {status_line.decode()}", file=sys.stderr)
+        sock.close()
+        sys.exit(1)
+
+    # Any bytes that arrived after the headers are the start of the stream.
+    # Write them immediately so we don't lose them.
+    leftover = buf[header_end:]
+    if leftover:
+        sys.stdout.buffer.write(leftover)
+        sys.stdout.buffer.flush()
+
+    # Switch stdin to raw mode if it is a TTY.  This lets interactive
+    # programs (shells, REPLs) receive each keystroke without waiting for
+    # Enter, and passes control characters through to the remote side.
+    is_tty  = sys.stdin.isatty()
+    old_tty = None
+    if is_tty:
+        import tty, termios
+        old_tty = termios.tcgetattr(sys.stdin.fileno())
+        tty.setraw(sys.stdin.fileno())
+
+    # Track stdin separately: when it reaches EOF we stop sending input but
+    # keep reading the socket until the server closes it.  Without this,
+    # running exec non-interactively (stdin = /dev/null or a pipe at EOF)
+    # would exit the loop before receiving any output from the process.
+    stdin_open = True
+    try:
+        while True:
+            watch = [sock] + ([sys.stdin.buffer] if stdin_open else [])
+            readable, _, _ = sel.select(watch, [], [], 1.0)
+
+            if sys.stdin.buffer in readable:
+                data = sys.stdin.buffer.read1(4096)
+                if not data:               # EOF / Ctrl-D
+                    stdin_open = False     # stop watching stdin, keep reading sock
+                else:
+                    sock.sendall(data)
+
+            if sock in readable:
+                data = sock.recv(4096)
+                if not data:               # server closed the connection
+                    break
+                sys.stdout.buffer.write(data)
+                sys.stdout.buffer.flush()
+
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if is_tty and old_tty is not None:
+            import termios
+            termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old_tty)
+        sock.close()
+
+
+def cmd_attach(args):
+    """GET /containers/{id}/attach — connect stdin/stdout to a running container."""
+    _upgrade_and_stream("GET", f"/containers/{args.id}/attach")
+
+
+def cmd_exec(args):
+    """POST /containers/{id}/exec — run a new command inside a running container."""
+    cmd = _strip_sep(args.cmd)
+    if not cmd:
+        print("error: a command is required", file=sys.stderr)
+        sys.exit(1)
+    _upgrade_and_stream("POST", f"/containers/{args.id}/exec", {"cmd": cmd})
 
 
 # ---------------------------------------------------------------------------
@@ -365,8 +487,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("id", metavar="ID|NAME")
     p.set_defaults(func=cmd_unpause)
 
-    # TODO Phase 4: attach ID|NAME
-    # TODO Phase 4: exec ID|NAME [--] cmd [args...]
+    # attach ID|NAME
+    p = sub.add_parser("attach", help="connect stdin/stdout to a running container")
+    p.add_argument("id", metavar="ID|NAME")
+    p.set_defaults(func=cmd_attach)
+
+    # exec ID|NAME [--] cmd [args...]
+    p = sub.add_parser("exec", help="run a command inside a running container")
+    p.add_argument("id", metavar="ID|NAME")
+    p.add_argument("cmd", nargs=argparse.REMAINDER, metavar="cmd")
+    p.set_defaults(func=cmd_exec)
 
     return parser
 
