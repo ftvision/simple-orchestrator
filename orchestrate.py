@@ -120,8 +120,9 @@ def cmd_ping(args):
 
 
 def cmd_ps(args):
-    """GET /containers — tabular list of all containers."""
-    status, data = request("GET", "/containers")
+    """GET /containers[?all=1] — tabular list of containers."""
+    path = "/containers?all=1" if args.all else "/containers"
+    status, data = request("GET", path)
     if status != 200:
         print(f"error: {_err(data)}", file=sys.stderr)
         sys.exit(1)
@@ -253,6 +254,26 @@ def cmd_logs(args):
         pass   # Ctrl-C is the normal way to stop following
 
 
+def cmd_pause(args):
+    """POST /containers/{id}/pause — freeze with SIGSTOP."""
+    status, data = request("POST", f"/containers/{args.id}/pause")
+    if status == 200:
+        print(f"paused {data['id'][:12]}")
+    else:
+        print(f"error: {_err(data)}", file=sys.stderr)
+        sys.exit(1)
+
+
+def cmd_unpause(args):
+    """POST /containers/{id}/unpause — resume with SIGCONT."""
+    status, data = request("POST", f"/containers/{args.id}/unpause")
+    if status == 200:
+        print(f"unpaused {data['id'][:12]}")
+    else:
+        print(f"error: {_err(data)}", file=sys.stderr)
+        sys.exit(1)
+
+
 # TODO Phase 4: cmd_attach — HTTP upgrade to raw bidirectional stream
 # TODO Phase 4: cmd_exec   — POST /containers/{id}/exec + attach stream
 
@@ -291,8 +312,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("ping", help="check if the daemon is running")
     p.set_defaults(func=cmd_ping)
 
-    # ps
-    p = sub.add_parser("ps", help="list all containers")
+    # ps [-a]
+    p = sub.add_parser("ps", help="list containers (default: running + paused only)")
+    p.add_argument("-a", "--all", action="store_true", help="show all containers including exited")
     p.set_defaults(func=cmd_ps)
 
     # run --name NAME [--] cmd [args...]
@@ -333,6 +355,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-f", "--follow", action="store_true", help="stream output until process exits")
     p.add_argument("id", metavar="ID|NAME")
     p.set_defaults(func=cmd_logs)
+
+    # pause / unpause
+    p = sub.add_parser("pause", help="freeze a running container (SIGSTOP)")
+    p.add_argument("id", metavar="ID|NAME")
+    p.set_defaults(func=cmd_pause)
+
+    p = sub.add_parser("unpause", help="resume a paused container (SIGCONT)")
+    p.add_argument("id", metavar="ID|NAME")
+    p.set_defaults(func=cmd_unpause)
 
     # TODO Phase 4: attach ID|NAME
     # TODO Phase 4: exec ID|NAME [--] cmd [args...]

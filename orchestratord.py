@@ -207,7 +207,7 @@ class OrchestratorHandler(BaseHTTPRequestHandler):
             status, result = 200, {"status": "ok"}
 
         elif parts == ["containers"]:
-            status, result = self._list()
+            status, result = self._list(show_all="all" in qs)
 
         elif len(parts) == 2 and parts[0] == "containers":
             status, result = self._inspect(parts[1])
@@ -242,8 +242,12 @@ class OrchestratorHandler(BaseHTTPRequestHandler):
             self._stop(parts[1])
             return
 
-        # TODO Phase 2: elif parts[2]=="pause":   os.kill(pid, SIGSTOP)
-        # TODO Phase 2: elif parts[2]=="unpause": os.kill(pid, SIGCONT)
+        elif len(parts) == 3 and parts[0] == "containers" and parts[2] == "pause":
+            status, result = self._pause(parts[1])
+
+        elif len(parts) == 3 and parts[0] == "containers" and parts[2] == "unpause":
+            status, result = self._unpause(parts[1])
+
         # TODO Phase 4: elif parts[2]=="exec": launch new proc inside container env
 
         else:
@@ -266,11 +270,18 @@ class OrchestratorHandler(BaseHTTPRequestHandler):
     # Route handlers — return (status_code, body) to the dispatcher
     # ------------------------------------------------------------------
 
-    def _list(self) -> tuple[int, list]:
-        """GET /containers — snapshot of all containers."""
-        # TODO: add ?state=running filter to mirror `docker ps` (no -a flag)
+    def _list(self, show_all: bool = False) -> tuple[int, list]:
+        """GET /containers[?all=1] — snapshot of containers.
+
+        Default (show_all=False) mirrors `docker ps`: only RUNNING and PAUSED
+        containers are returned.  Pass ?all=1 to see CREATED and EXITED too.
+        """
+        active = {State.RUNNING, State.PAUSED}
         with self.server.lock:
-            result = [c.to_dict() for c in self.server.containers.values()]
+            result = [
+                c.to_dict() for c in self.server.containers.values()
+                if show_all or c.state in active
+            ]
         return 200, result
 
     def _inspect(self, id_or_name: str) -> tuple[int, dict]:
@@ -350,11 +361,16 @@ class OrchestratorHandler(BaseHTTPRequestHandler):
             c = self._resolve(id_or_name)
             if c is None:
                 return self._json(404, {"error": f"not found: {id_or_name}"})
-            if c.state != State.RUNNING:
-                return self._json(409, {"error": f"container is {c.state.value}, not running"})
+            if c.state not in (State.RUNNING, State.PAUSED):
+                return self._json(409, {"error": f"container is {c.state.value}, not stoppable"})
+            was_paused = c.state == State.PAUSED
             proc = c.proc  # safe to use after lock release — proc itself is thread-safe
 
         # Step 2: send signal and wait *outside* the lock.
+        if was_paused:
+            # A SIGSTOP'd process won't receive SIGTERM — it's frozen.  Send
+            # SIGCONT first to unfreeze it so the normal termination flow works.
+            os.kill(proc.pid, signal.SIGCONT)
         proc.terminate()  # SIGTERM
         try:
             proc.wait(timeout=5.0)
@@ -383,9 +399,38 @@ class OrchestratorHandler(BaseHTTPRequestHandler):
             c = self._resolve(id_or_name)
             if c is None:
                 return 404, {"error": f"not found: {id_or_name}"}
-            if c.state == State.RUNNING:
+            if c.state in (State.RUNNING, State.PAUSED):
                 return 409, {"error": "stop the container before removing it"}
             del self.server.containers[c.id]
+            return 200, c.to_dict()
+
+    def _pause(self, id_or_name: str) -> tuple[int, dict]:
+        """POST /containers/{id}/pause — freeze the process with SIGSTOP."""
+        with self.server.lock:
+            c = self._resolve(id_or_name)
+            if c is None:
+                return 404, {"error": f"not found: {id_or_name}"}
+            if c.state != State.RUNNING:
+                return 409, {"error": f"cannot pause: container is {c.state.value}"}
+
+            # SIGSTOP cannot be caught or ignored — it always freezes the process
+            # immediately.  Unlike Docker (which uses the cgroup freezer to also
+            # stop child processes), this only affects the direct process.
+            os.kill(c.pid, signal.SIGSTOP)
+            c.state = State.PAUSED
+            return 200, c.to_dict()
+
+    def _unpause(self, id_or_name: str) -> tuple[int, dict]:
+        """POST /containers/{id}/unpause — resume a paused process with SIGCONT."""
+        with self.server.lock:
+            c = self._resolve(id_or_name)
+            if c is None:
+                return 404, {"error": f"not found: {id_or_name}"}
+            if c.state != State.PAUSED:
+                return 409, {"error": f"cannot unpause: container is {c.state.value}"}
+
+            os.kill(c.pid, signal.SIGCONT)
+            c.state = State.RUNNING
             return 200, c.to_dict()
 
     def _logs(self, id_or_name: str, follow: bool):
