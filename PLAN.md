@@ -204,11 +204,11 @@ For `attach`: after the 101 response, use `select.select()` on
 - [x] `orchestrate attach` raw I/O loop
 - [x] `exec` endpoint + command
 
-### Phase 5 — Polish
-- [ ] `pause`/`unpause`
-- [ ] Name-to-ID resolution (so CLI accepts names)
-- [ ] Graceful daemon shutdown (SIGTERM handler)
-- [ ] `orchestrate logs -f` (follow/tail mode using long-poll or chunked transfer)
+### Phase 5 — Polish ✓
+- [x] `pause`/`unpause`
+- [x] Name-to-ID resolution (so CLI accepts names)
+- [x] Graceful daemon shutdown (SIGTERM handler)
+- [x] `orchestrate logs -f` (follow/tail mode using long-poll or chunked transfer)
 
 ---
 

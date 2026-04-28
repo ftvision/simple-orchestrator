@@ -16,6 +16,9 @@ chunked-transfer follow mode (?follow=1).
 
 Phase 4 adds: HTTP upgrade (101) for attach and exec, bidirectional raw
 socket stream, per-container attach subscriber queues.
+
+Phase 5 adds: graceful shutdown (SIGTERM all running containers, wait,
+SIGKILL stragglers), --socket PATH flag.
 """
 
 import json
@@ -769,17 +772,71 @@ def _run_reaper(server: UnixStreamServer):
 # Graceful shutdown
 # ---------------------------------------------------------------------------
 
-def _make_shutdown_handler(server: UnixStreamServer):
-    """Closure so the signal handler can reference the server instance."""
+def _stop_all_containers(server: UnixStreamServer, timeout: float = 5.0):
+    """
+    SIGTERM every RUNNING/PAUSED container, wait up to `timeout` seconds for
+    them all to exit, then SIGKILL any still alive.
+
+    Called from the shutdown handler — mirrors what `docker stop` does to
+    each container when the Docker daemon is asked to shut down cleanly.
+
+    PAUSED containers get SIGCONT first so they can actually receive SIGTERM
+    (a frozen process queues signals but doesn't act on them).
+    """
+    with server.lock:
+        # Collect (container, proc) pairs for every active container.
+        # We snapshot them here so we can release the lock before the slow wait.
+        active = [
+            (c, c.proc)
+            for c in server.containers.values()
+            if c.state in (State.RUNNING, State.PAUSED) and c.proc is not None
+        ]
+
+    if not active:
+        return
+
+    print(f"[daemon] stopping {len(active)} container(s)...", file=sys.stderr)
+
+    # Phase 1: send SIGTERM (unfreeze paused containers first)
+    for c, proc in active:
+        try:
+            if c.state == State.PAUSED:
+                os.kill(proc.pid, signal.SIGCONT)
+            proc.terminate()
+        except ProcessLookupError:
+            pass   # already gone — race with natural exit
+
+    # Phase 2: wait up to `timeout` seconds for all to exit
+    deadline = time.monotonic() + timeout
+    for c, proc in active:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            pass
+
+    # Phase 3: SIGKILL any still alive
+    for c, proc in active:
+        if proc.poll() is None:
+            print(f"[daemon] killing {c.id[:12]} ({c.name}) — did not stop in time",
+                  file=sys.stderr)
+            try:
+                proc.kill()
+                proc.wait()
+            except ProcessLookupError:
+                pass
+
+
+def _make_shutdown_handler(server: UnixStreamServer, socket_path: str):
+    """Closure so the signal handler can reference the server and socket path."""
     def handler(*_):
         print("\n[daemon] shutting down...", file=sys.stderr)
-
-        # TODO Phase 5: iterate containers, SIGTERM all RUNNING ones, wait up
-        #               to 5 s, then SIGKILL stragglers — mirrors `docker stop`.
-
+        _stop_all_containers(server)
         server.server_close()
         try:
-            os.unlink(SOCKET_PATH)
+            os.unlink(socket_path)
         except FileNotFoundError:
             pass
         sys.exit(0)
@@ -792,18 +849,25 @@ def _make_shutdown_handler(server: UnixStreamServer):
 # ---------------------------------------------------------------------------
 
 def main():
-    # TODO: accept --socket PATH via argparse to override SOCKET_PATH at runtime
+    import argparse
+    parser = argparse.ArgumentParser(prog="orchestratord",
+                                     description="Simple process orchestrator daemon.")
+    parser.add_argument("--socket", default=SOCKET_PATH, metavar="PATH",
+                        help=f"Unix socket path to bind (default: {SOCKET_PATH})")
+    args = parser.parse_args()
 
-    server = UnixStreamServer(SOCKET_PATH, OrchestratorHandler)
+    socket_path = args.socket
 
-    signal.signal(signal.SIGINT,  _make_shutdown_handler(server))
-    signal.signal(signal.SIGTERM, _make_shutdown_handler(server))
+    server = UnixStreamServer(socket_path, OrchestratorHandler)
+
+    signal.signal(signal.SIGINT,  _make_shutdown_handler(server, socket_path))
+    signal.signal(signal.SIGTERM, _make_shutdown_handler(server, socket_path))
 
     # daemon=True: reaper must not keep the process alive after sys.exit()
     reaper = threading.Thread(target=_run_reaper, args=(server,), daemon=True)
     reaper.start()
 
-    print(f"[daemon] listening on {SOCKET_PATH}", file=sys.stderr)
+    print(f"[daemon] listening on {socket_path}", file=sys.stderr)
     server.serve_forever()
 
 
