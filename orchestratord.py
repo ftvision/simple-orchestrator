@@ -10,6 +10,9 @@ Startup sequence:
 Phase 2 adds: Container dataclass, in-memory registry, ThreadingMixIn,
 process lifecycle endpoints (create/run/start/stop/rm), list/inspect,
 and the reaper thread.
+
+Phase 3 adds: per-container log reader thread, GET /containers/{id}/logs,
+chunked-transfer follow mode (?follow=1).
 """
 
 import json
@@ -22,7 +25,7 @@ import sys
 import threading
 import time
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler
 
@@ -39,7 +42,8 @@ class Container:
     One managed process — our equivalent of a Docker container.
 
     `proc` is runtime-only (a live Popen handle) and is never sent over the
-    wire.  to_dict() produces the JSON-safe snapshot for API responses.
+    wire.  `stdout_log`, `log_cond`, and `log_closed` are also runtime-only;
+    they exist to support the logs endpoint and are excluded from to_dict().
     """
     id:         str
     name:       str
@@ -47,10 +51,16 @@ class Container:
     state:      State
     created_at: datetime
     pid:        int | None               = None
-    proc:       subprocess.Popen | None  = None  # never serialized
+    proc:       subprocess.Popen | None  = None   # never serialized
     started_at: datetime | None          = None
     exited_at:  datetime | None          = None
     exit_code:  int | None               = None
+
+    # Phase 3: log capture.  All three fields are always accessed while
+    # holding log_cond to keep reads and writes consistent.
+    stdout_log: list[str]           = field(default_factory=list)
+    log_cond:   threading.Condition = field(default_factory=threading.Condition)
+    log_closed: bool                = False   # True once stdout pipe reaches EOF
 
     def to_dict(self) -> dict:
         return {
@@ -63,7 +73,65 @@ class Container:
             "started_at": self.started_at.isoformat() if self.started_at else None,
             "exited_at":  self.exited_at.isoformat()  if self.exited_at  else None,
             "exit_code":  self.exit_code,
+            "log_lines":  len(self.stdout_log),
         }
+
+
+# ---------------------------------------------------------------------------
+# Log capture (Phase 3)
+# ---------------------------------------------------------------------------
+
+def _log_reader(c: Container, proc: subprocess.Popen):
+    """
+    Drain the process's stdout/stderr pipe into c.stdout_log.
+
+    Runs in its own daemon thread per container.  Blocks on proc.stdout
+    (a plain file-read loop) until the pipe closes — which happens when
+    the process exits and all buffered data has been read.
+
+    Notifies c.log_cond on every new line so that follow handlers can
+    wake up immediately instead of polling.  The finally block sets
+    c.log_closed = True and does one last notify so follow handlers know
+    the stream is over and can close the connection.
+    """
+    try:
+        for raw in proc.stdout:
+            line = raw.decode(errors="replace").rstrip("\n")
+            with c.log_cond:
+                c.stdout_log.append(line)
+                c.log_cond.notify_all()
+    finally:
+        with c.log_cond:
+            c.log_closed = True
+            c.log_cond.notify_all()
+
+
+def _launch(c: Container):
+    """
+    Fork the managed process and wire up log capture.
+
+    stdout and stderr are merged onto a single PIPE (stderr=STDOUT) so the
+    log reader sees interleaved output in the order the process wrote it —
+    matching Docker's default `docker logs` behaviour.
+
+    Must be called while the registry lock is held.  fork() + exec() is
+    O(μs) due to copy-on-write, so the hold time is negligible.
+    """
+    proc = subprocess.Popen(
+        c.cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,  # merge stderr into stdout
+    )
+    c.proc        = proc
+    c.pid         = proc.pid
+    c.state       = State.RUNNING
+    c.started_at  = datetime.now()
+    c.exit_code   = None
+    c.exited_at   = None
+    c.log_closed  = False   # reset on restart so follow handlers don't exit early
+
+    reader = threading.Thread(target=_log_reader, args=(c, proc), daemon=True)
+    reader.start()
 
 
 # ---------------------------------------------------------------------------
@@ -82,9 +150,9 @@ class UnixStreamServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     shutdown handler from actually terminating the process.
     """
 
-    address_family    = socket.AF_UNIX
+    address_family      = socket.AF_UNIX
     allow_reuse_address = True   # SO_REUSEADDR is a no-op on AF_UNIX but harmless
-    daemon_threads    = True
+    daemon_threads      = True
 
     def __init__(self, *args, **kwargs):
         # Initialise the registry *before* super().__init__ because super()
@@ -121,8 +189,8 @@ class OrchestratorHandler(BaseHTTPRequestHandler):
     Never hold it while doing socket I/O — compute the response under the lock,
     store it in a local variable, release, then call self._json().
 
-    The one exception is _handle_stop, which must release the lock during the
-    SIGTERM wait to avoid starving other concurrent requests for up to 5 s.
+    Exceptions to the tuple pattern: _stop (releases lock during SIGTERM wait)
+    and _logs (manages its own streaming response).
     """
 
     # ------------------------------------------------------------------
@@ -130,8 +198,10 @@ class OrchestratorHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------
 
     def do_GET(self):
-        path  = urllib.parse.urlparse(self.path).path
-        parts = path.strip("/").split("/")
+        parsed = urllib.parse.urlparse(self.path)
+        path   = parsed.path
+        parts  = path.strip("/").split("/")
+        qs     = urllib.parse.parse_qs(parsed.query)
 
         if parts == ["ping"]:
             status, result = 200, {"status": "ok"}
@@ -142,8 +212,12 @@ class OrchestratorHandler(BaseHTTPRequestHandler):
         elif len(parts) == 2 and parts[0] == "containers":
             status, result = self._inspect(parts[1])
 
-        # TODO Phase 3: elif len(parts)==3 and parts[2]=="logs": stream log lines
-        # TODO Phase 4: elif len(parts)==3 and parts[2]=="attach": HTTP upgrade
+        elif len(parts) == 3 and parts[0] == "containers" and parts[2] == "logs":
+            # _logs manages its own response (snapshot JSON or chunked stream)
+            self._logs(parts[1], follow="follow" in qs)
+            return
+
+        # TODO Phase 4: elif parts[2]=="attach": HTTP upgrade to raw stream
 
         else:
             status, result = 404, {"error": f"no route for GET {self.path}"}
@@ -189,7 +263,7 @@ class OrchestratorHandler(BaseHTTPRequestHandler):
         self._json(status, result)
 
     # ------------------------------------------------------------------
-    # Route handlers — return (status_code, body_dict) to the dispatcher
+    # Route handlers — return (status_code, body) to the dispatcher
     # ------------------------------------------------------------------
 
     def _list(self) -> tuple[int, list]:
@@ -240,18 +314,12 @@ class OrchestratorHandler(BaseHTTPRequestHandler):
             if any(c.name == name for c in self.server.containers.values()):
                 return 409, {"error": f"name '{name}' already in use"}
 
-            # Popen forks immediately and returns; child exec() is async.
-            # Holding the lock across fork() is safe — fork is O(μs) due to
-            # copy-on-write.  We'll replace DEVNULL with PIPE in Phase 3.
-            # TODO Phase 3: stdout=PIPE, stderr=PIPE + reader thread
-            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
-                                         stderr=subprocess.DEVNULL)
             c = Container(
                 id=generate_id(), name=name, cmd=cmd,
-                state=State.RUNNING, created_at=datetime.now(),
-                started_at=datetime.now(), pid=proc.pid, proc=proc,
+                state=State.CREATED, created_at=datetime.now(),
             )
             self.server.containers[c.id] = c
+            _launch(c)   # sets state=RUNNING, starts log reader thread
             return 201, c.to_dict()
 
     def _start(self, id_or_name: str) -> tuple[int, dict]:
@@ -263,15 +331,7 @@ class OrchestratorHandler(BaseHTTPRequestHandler):
             if c.state not in (State.CREATED, State.EXITED):
                 return 409, {"error": f"cannot start: container is {c.state.value}"}
 
-            # TODO Phase 3: stdout=PIPE, stderr=PIPE + reader thread
-            proc = subprocess.Popen(c.cmd, stdout=subprocess.DEVNULL,
-                                           stderr=subprocess.DEVNULL)
-            c.proc       = proc
-            c.pid        = proc.pid
-            c.state      = State.RUNNING
-            c.started_at = datetime.now()
-            c.exit_code  = None   # clear from previous run
-            c.exited_at  = None
+            _launch(c)   # sets state=RUNNING, starts log reader thread
             return 200, c.to_dict()
 
     def _stop(self, id_or_name: str):
@@ -327,6 +387,76 @@ class OrchestratorHandler(BaseHTTPRequestHandler):
                 return 409, {"error": "stop the container before removing it"}
             del self.server.containers[c.id]
             return 200, c.to_dict()
+
+    def _logs(self, id_or_name: str, follow: bool):
+        """
+        GET /containers/{id}/logs[?follow=1]
+
+        Without ?follow: returns a JSON snapshot {"lines": [...], "count": N}.
+        With ?follow=1: streams lines in real time using HTTP chunked transfer
+        encoding, one chunk per line.  The connection stays open until the
+        process exits (stdout pipe closes) or the client disconnects.
+
+        Why chunked and not Content-Length?  We don't know the total size
+        in advance when following.  Chunked encoding lets us send each line
+        the moment it arrives without buffering the whole output first.
+        """
+        with self.server.lock:
+            c = self._resolve(id_or_name)
+            if c is None:
+                return self._json(404, {"error": f"not found: {id_or_name}"})
+
+        if not follow:
+            with c.log_cond:
+                lines = list(c.stdout_log)
+            self._json(200, {"lines": lines, "count": len(lines)})
+            return
+
+        # --- follow mode ---
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        # Chunked encoding: no Content-Length; terminal "0\r\n\r\n" signals EOF.
+        # http.client on the CLI side decodes chunked framing transparently,
+        # so resp.readline() returns plain text lines without the hex sizes.
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+
+        sent = 0
+        try:
+            while True:
+                with c.log_cond:
+                    # Block until there are unsent lines or stdout has closed.
+                    # Timeout of 5 s is a safety net: if log_closed was set
+                    # between the predicate check and wait(), we catch it next
+                    # iteration at the latest.
+                    c.log_cond.wait_for(
+                        lambda: len(c.stdout_log) > sent or c.log_closed,
+                        timeout=5.0,
+                    )
+                    # Read new lines and the done flag atomically while holding
+                    # log_cond, so we can't race with the log reader thread.
+                    new_lines = list(c.stdout_log)[sent:]
+                    is_done   = c.log_closed
+
+                for line in new_lines:
+                    payload = (line + "\n").encode()
+                    # Chunked frame: "{hex_len}\r\n{data}\r\n"
+                    self.wfile.write(f"{len(payload):x}\r\n".encode() + payload + b"\r\n")
+                self.wfile.flush()
+                sent += len(new_lines)
+
+                if is_done:
+                    break
+
+        except (BrokenPipeError, ConnectionResetError):
+            return  # client disconnected (normal: Ctrl-C on `logs -f`)
+
+        # Terminal chunk tells the HTTP client the response is complete.
+        try:
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     # ------------------------------------------------------------------
     # Shared utilities
@@ -391,6 +521,9 @@ def _run_reaper(server: UnixStreamServer):
 
     Poll interval is 0.5 s — imperceptible latency for a demo; lower burns
     more CPU, higher makes `ps` lag after a process exits naturally.
+
+    Note: the log reader thread captures stdout independently.  The reaper
+    only updates the state machine; it does not need to know about logs.
     """
     while True:
         time.sleep(0.5)

@@ -193,10 +193,10 @@ For `attach`: after the 101 response, use `select.select()` on
 - [x] Reaper thread
 - [x] `ps`, `inspect`, `run` commands
 
-### Phase 3 — Logs
-- [ ] Per-container log reader thread
-- [ ] `GET /containers/{id}/logs`
-- [ ] `orchestrate logs` command
+### Phase 3 — Logs ✓
+- [x] Per-container log reader thread
+- [x] `GET /containers/{id}/logs`
+- [x] `orchestrate logs` command
 
 ### Phase 4 — Attach & exec
 - [ ] HTTP upgrade in server

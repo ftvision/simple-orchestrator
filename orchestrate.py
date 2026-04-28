@@ -10,6 +10,7 @@ Everything above that layer (request building, header parsing, body reading)
 is unchanged stdlib code.
 
 Phase 2 adds: ps, run, create, start, stop, rm, inspect.
+Phase 3 adds: logs, logs -f (chunked stream via readline()).
 """
 
 import argparse
@@ -211,7 +212,47 @@ def cmd_inspect(args):
         sys.exit(1)
 
 
-# TODO Phase 3: cmd_logs — GET /containers/{id}/logs, with -f/--follow tail mode
+def cmd_logs(args):
+    """GET /containers/{id}/logs — print buffered output, optionally follow."""
+    if not args.follow:
+        status, data = request("GET", f"/containers/{args.id}/logs")
+        if status != 200:
+            print(f"error: {_err(data)}", file=sys.stderr)
+            sys.exit(1)
+        for line in data["lines"]:
+            print(line)
+        return
+
+    # Follow mode: the daemon streams plain text via HTTP chunked transfer
+    # encoding.  We open a raw connection (bypassing request(), which calls
+    # resp.read() eagerly and would block until the process exits) and call
+    # resp.readline() to get one line at a time as each chunk arrives.
+    #
+    # http.client.HTTPResponse decodes chunked framing transparently, so
+    # readline() sees plain "\n"-terminated lines with no hex size prefixes.
+    conn = UnixHTTPConnection(SOCKET_PATH)
+    try:
+        conn.request("GET", f"/containers/{args.id}/logs?follow=1")
+        resp = conn.getresponse()
+    except (ConnectionRefusedError, FileNotFoundError):
+        print(f"error: daemon not running (no socket at {SOCKET_PATH})", file=sys.stderr)
+        sys.exit(1)
+
+    if resp.status != 200:
+        print(f"error: {_err(json.loads(resp.read()))}", file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        while True:
+            line = resp.readline()
+            if not line:   # empty bytes = server closed the stream (process exited)
+                break
+            sys.stdout.buffer.write(line)
+            sys.stdout.buffer.flush()
+    except KeyboardInterrupt:
+        pass   # Ctrl-C is the normal way to stop following
+
+
 # TODO Phase 4: cmd_attach — HTTP upgrade to raw bidirectional stream
 # TODO Phase 4: cmd_exec   — POST /containers/{id}/exec + attach stream
 
@@ -287,7 +328,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("id", metavar="ID|NAME")
     p.set_defaults(func=cmd_inspect)
 
-    # TODO Phase 3: logs [-f] ID|NAME
+    # logs [-f] ID|NAME
+    p = sub.add_parser("logs", help="fetch container output")
+    p.add_argument("-f", "--follow", action="store_true", help="stream output until process exits")
+    p.add_argument("id", metavar="ID|NAME")
+    p.set_defaults(func=cmd_logs)
+
     # TODO Phase 4: attach ID|NAME
     # TODO Phase 4: exec ID|NAME [--] cmd [args...]
 
