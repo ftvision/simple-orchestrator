@@ -1,0 +1,451 @@
+"""
+orchestratord.py — the daemon.
+
+Startup sequence:
+  1. Bind a Unix domain socket at SOCKET_PATH.
+  2. Serve HTTP requests on that socket (one thread per connection).
+  3. Run a background reaper thread that notices process exits.
+  4. Handle SIGINT/SIGTERM for graceful shutdown.
+
+Phase 2 adds: Container dataclass, in-memory registry, ThreadingMixIn,
+process lifecycle endpoints (create/run/start/stop/rm), list/inspect,
+and the reaper thread.
+"""
+
+import json
+import os
+import signal
+import socket
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from dataclasses import dataclass
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler
+
+from shared import SOCKET_PATH, State, generate_id
+
+
+# ---------------------------------------------------------------------------
+# Data model
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Container:
+    """
+    One managed process — our equivalent of a Docker container.
+
+    `proc` is runtime-only (a live Popen handle) and is never sent over the
+    wire.  to_dict() produces the JSON-safe snapshot for API responses.
+    """
+    id:         str
+    name:       str
+    cmd:        list[str]
+    state:      State
+    created_at: datetime
+    pid:        int | None               = None
+    proc:       subprocess.Popen | None  = None  # never serialized
+    started_at: datetime | None          = None
+    exited_at:  datetime | None          = None
+    exit_code:  int | None               = None
+
+    def to_dict(self) -> dict:
+        return {
+            "id":         self.id,
+            "name":       self.name,
+            "cmd":        self.cmd,
+            "state":      self.state.value,
+            "pid":        self.pid,
+            "created_at": self.created_at.isoformat(),
+            "started_at": self.started_at.isoformat() if self.started_at else None,
+            "exited_at":  self.exited_at.isoformat()  if self.exited_at  else None,
+            "exit_code":  self.exit_code,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Unix socket HTTP server
+# ---------------------------------------------------------------------------
+
+class UnixStreamServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    """
+    TCPServer rewired to AF_UNIX with one thread per accepted connection.
+
+    ThreadingMixIn is critical for Phase 4 (attach): a long-running attach
+    stream on one connection must not block ps/stop/etc on other connections.
+    Without it, serve_forever() handles one connection at a time.
+
+    daemon_threads = True: worker threads must not prevent sys.exit() in the
+    shutdown handler from actually terminating the process.
+    """
+
+    address_family    = socket.AF_UNIX
+    allow_reuse_address = True   # SO_REUSEADDR is a no-op on AF_UNIX but harmless
+    daemon_threads    = True
+
+    def __init__(self, *args, **kwargs):
+        # Initialise the registry *before* super().__init__ because super()
+        # calls server_bind() + server_activate(), making the socket live.
+        # A client theoretically connecting before __init__ returns would see
+        # an AttributeError if containers/lock didn't exist yet.
+        self.containers: dict[str, Container] = {}
+        self.lock = threading.Lock()
+        super().__init__(*args, **kwargs)
+
+    def server_bind(self):
+        # A stale socket file from a crashed previous run causes bind() to
+        # fail with EADDRINUSE.  Remove it first.
+        try:
+            os.unlink(self.server_address)
+        except FileNotFoundError:
+            pass
+        super().server_bind()
+
+
+# ---------------------------------------------------------------------------
+# HTTP request handler
+# ---------------------------------------------------------------------------
+
+class OrchestratorHandler(BaseHTTPRequestHandler):
+    """
+    Routes one HTTP request to the right handler method.
+
+    Instantiation IS handling — BaseHTTPRequestHandler calls handle() in
+    __init__, which calls do_GET / do_POST / do_DELETE.  State shared across
+    requests lives on self.server, not on self.
+
+    Lock discipline: acquire self.server.lock only while touching the registry.
+    Never hold it while doing socket I/O — compute the response under the lock,
+    store it in a local variable, release, then call self._json().
+
+    The one exception is _handle_stop, which must release the lock during the
+    SIGTERM wait to avoid starving other concurrent requests for up to 5 s.
+    """
+
+    # ------------------------------------------------------------------
+    # HTTP verb dispatchers
+    # ------------------------------------------------------------------
+
+    def do_GET(self):
+        path  = urllib.parse.urlparse(self.path).path
+        parts = path.strip("/").split("/")
+
+        if parts == ["ping"]:
+            status, result = 200, {"status": "ok"}
+
+        elif parts == ["containers"]:
+            status, result = self._list()
+
+        elif len(parts) == 2 and parts[0] == "containers":
+            status, result = self._inspect(parts[1])
+
+        # TODO Phase 3: elif len(parts)==3 and parts[2]=="logs": stream log lines
+        # TODO Phase 4: elif len(parts)==3 and parts[2]=="attach": HTTP upgrade
+
+        else:
+            status, result = 404, {"error": f"no route for GET {self.path}"}
+
+        self._json(status, result)
+
+    def do_POST(self):
+        path  = urllib.parse.urlparse(self.path).path
+        parts = path.strip("/").split("/")
+
+        if parts == ["containers", "create"]:
+            status, result = self._create()
+
+        elif parts == ["containers", "run"]:
+            status, result = self._run()
+
+        elif len(parts) == 3 and parts[0] == "containers" and parts[2] == "start":
+            status, result = self._start(parts[1])
+
+        elif len(parts) == 3 and parts[0] == "containers" and parts[2] == "stop":
+            # stop manages its own response because it releases the lock mid-flight
+            self._stop(parts[1])
+            return
+
+        # TODO Phase 2: elif parts[2]=="pause":   os.kill(pid, SIGSTOP)
+        # TODO Phase 2: elif parts[2]=="unpause": os.kill(pid, SIGCONT)
+        # TODO Phase 4: elif parts[2]=="exec": launch new proc inside container env
+
+        else:
+            status, result = 404, {"error": f"no route for POST {self.path}"}
+
+        self._json(status, result)
+
+    def do_DELETE(self):
+        path  = urllib.parse.urlparse(self.path).path
+        parts = path.strip("/").split("/")
+
+        if len(parts) == 2 and parts[0] == "containers":
+            status, result = self._rm(parts[1])
+        else:
+            status, result = 404, {"error": f"no route for DELETE {self.path}"}
+
+        self._json(status, result)
+
+    # ------------------------------------------------------------------
+    # Route handlers — return (status_code, body_dict) to the dispatcher
+    # ------------------------------------------------------------------
+
+    def _list(self) -> tuple[int, list]:
+        """GET /containers — snapshot of all containers."""
+        # TODO: add ?state=running filter to mirror `docker ps` (no -a flag)
+        with self.server.lock:
+            result = [c.to_dict() for c in self.server.containers.values()]
+        return 200, result
+
+    def _inspect(self, id_or_name: str) -> tuple[int, dict]:
+        """GET /containers/{id} — full detail for one container."""
+        with self.server.lock:
+            c = self._resolve(id_or_name)
+            if c is None:
+                return 404, {"error": f"not found: {id_or_name}"}
+            return 200, c.to_dict()
+
+    def _create(self) -> tuple[int, dict]:
+        """POST /containers/create — allocate a container without starting it."""
+        body = self._read_json()
+        name = body.get("name", "").strip()
+        cmd  = body.get("cmd",  [])
+
+        if not name: return 400, {"error": "'name' is required"}
+        if not cmd:  return 400, {"error": "'cmd' is required (list of strings)"}
+
+        with self.server.lock:
+            if any(c.name == name for c in self.server.containers.values()):
+                return 409, {"error": f"name '{name}' already in use"}
+
+            c = Container(
+                id=generate_id(), name=name, cmd=cmd,
+                state=State.CREATED, created_at=datetime.now(),
+            )
+            self.server.containers[c.id] = c
+            return 201, c.to_dict()
+
+    def _run(self) -> tuple[int, dict]:
+        """POST /containers/run — create + start in one round-trip."""
+        body = self._read_json()
+        name = body.get("name", "").strip()
+        cmd  = body.get("cmd",  [])
+
+        if not name: return 400, {"error": "'name' is required"}
+        if not cmd:  return 400, {"error": "'cmd' is required (list of strings)"}
+
+        with self.server.lock:
+            if any(c.name == name for c in self.server.containers.values()):
+                return 409, {"error": f"name '{name}' already in use"}
+
+            # Popen forks immediately and returns; child exec() is async.
+            # Holding the lock across fork() is safe — fork is O(μs) due to
+            # copy-on-write.  We'll replace DEVNULL with PIPE in Phase 3.
+            # TODO Phase 3: stdout=PIPE, stderr=PIPE + reader thread
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL)
+            c = Container(
+                id=generate_id(), name=name, cmd=cmd,
+                state=State.RUNNING, created_at=datetime.now(),
+                started_at=datetime.now(), pid=proc.pid, proc=proc,
+            )
+            self.server.containers[c.id] = c
+            return 201, c.to_dict()
+
+    def _start(self, id_or_name: str) -> tuple[int, dict]:
+        """POST /containers/{id}/start — fork the process for a CREATED/EXITED container."""
+        with self.server.lock:
+            c = self._resolve(id_or_name)
+            if c is None:
+                return 404, {"error": f"not found: {id_or_name}"}
+            if c.state not in (State.CREATED, State.EXITED):
+                return 409, {"error": f"cannot start: container is {c.state.value}"}
+
+            # TODO Phase 3: stdout=PIPE, stderr=PIPE + reader thread
+            proc = subprocess.Popen(c.cmd, stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.DEVNULL)
+            c.proc       = proc
+            c.pid        = proc.pid
+            c.state      = State.RUNNING
+            c.started_at = datetime.now()
+            c.exit_code  = None   # clear from previous run
+            c.exited_at  = None
+            return 200, c.to_dict()
+
+    def _stop(self, id_or_name: str):
+        """
+        POST /containers/{id}/stop — SIGTERM, wait up to 5 s, then SIGKILL.
+
+        Sends its own response instead of returning a tuple because it must
+        release the lock during the wait.  Holding the lock for 5 s would
+        block every other concurrent request (ps, inspect, run, etc.).
+
+        The pattern mirrors Docker: SIGTERM gives the process a chance to
+        flush state / close connections; SIGKILL is the hard backstop.
+        """
+        # Step 1: validate state and grab the proc handle, then release lock.
+        with self.server.lock:
+            c = self._resolve(id_or_name)
+            if c is None:
+                return self._json(404, {"error": f"not found: {id_or_name}"})
+            if c.state != State.RUNNING:
+                return self._json(409, {"error": f"container is {c.state.value}, not running"})
+            proc = c.proc  # safe to use after lock release — proc itself is thread-safe
+
+        # Step 2: send signal and wait *outside* the lock.
+        proc.terminate()  # SIGTERM
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()   # SIGKILL — process ignored SIGTERM
+            proc.wait()   # reap to avoid zombie
+
+        # Step 3: update state.  The reaper may have already transitioned to
+        # EXITED if the process died between our terminate() call and wait().
+        # Setting EXITED again is idempotent and safe.
+        with self.server.lock:
+            c = self._resolve(id_or_name)
+            if c is None:
+                return self._json(404, {"error": "container disappeared during stop"})
+            c.state     = State.EXITED
+            c.exit_code = proc.returncode
+            c.exited_at = datetime.now()
+            c.pid       = None
+            snapshot = c.to_dict()
+
+        self._json(200, snapshot)
+
+    def _rm(self, id_or_name: str) -> tuple[int, dict]:
+        """DELETE /containers/{id} — remove a stopped container from the registry."""
+        with self.server.lock:
+            c = self._resolve(id_or_name)
+            if c is None:
+                return 404, {"error": f"not found: {id_or_name}"}
+            if c.state == State.RUNNING:
+                return 409, {"error": "stop the container before removing it"}
+            del self.server.containers[c.id]
+            return 200, c.to_dict()
+
+    # ------------------------------------------------------------------
+    # Shared utilities
+    # ------------------------------------------------------------------
+
+    def _resolve(self, id_or_name: str) -> Container | None:
+        """
+        Look up a container by full ID, ID prefix, or exact name.
+        Must be called with self.server.lock already held.
+
+        Prefix matching (e.g. "abc12" finding "abc123def456") mirrors Docker's
+        short-ID UX so the user doesn't have to type 12 chars every time.
+        """
+        containers = self.server.containers
+
+        if id_or_name in containers:
+            return containers[id_or_name]
+
+        prefix = [c for cid, c in containers.items() if cid.startswith(id_or_name)]
+        if len(prefix) == 1:
+            return prefix[0]
+
+        named = [c for c in containers.values() if c.name == id_or_name]
+        if len(named) == 1:
+            return named[0]
+
+        return None
+
+    def _json(self, status: int, body):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _read_json(self) -> dict:
+        length = int(self.headers.get("Content-Length", 0))
+        if length == 0:
+            return {}
+        return json.loads(self.rfile.read(length))
+
+    def log_message(self, fmt, *args):
+        # The default implementation calls self.address_string() which tries
+        # reverse-DNS on client_address.  AF_UNIX sets client_address = ""
+        # which crashes getnameinfo().  Print a simpler line instead.
+        print(f"[daemon] {fmt % args}", file=sys.stderr)
+
+
+# ---------------------------------------------------------------------------
+# Reaper thread
+# ---------------------------------------------------------------------------
+
+def _run_reaper(server: UnixStreamServer):
+    """
+    Background thread: transition RUNNING containers to EXITED when their
+    process exits without an explicit `stop` call.
+
+    This is the equivalent of containerd-shim: it sits between the process
+    and PID 1 of the host, waits for exit, and records the exit code so that
+    `inspect` / `ps` reflect the real state even if no one called `stop`.
+
+    Poll interval is 0.5 s — imperceptible latency for a demo; lower burns
+    more CPU, higher makes `ps` lag after a process exits naturally.
+    """
+    while True:
+        time.sleep(0.5)
+        with server.lock:
+            for c in server.containers.values():
+                if c.state == State.RUNNING and c.proc is not None:
+                    rc = c.proc.poll()  # non-blocking; None means still alive
+                    if rc is not None:
+                        c.state     = State.EXITED
+                        c.exit_code = rc
+                        c.exited_at = datetime.now()
+                        c.pid       = None
+
+
+# ---------------------------------------------------------------------------
+# Graceful shutdown
+# ---------------------------------------------------------------------------
+
+def _make_shutdown_handler(server: UnixStreamServer):
+    """Closure so the signal handler can reference the server instance."""
+    def handler(*_):
+        print("\n[daemon] shutting down...", file=sys.stderr)
+
+        # TODO Phase 5: iterate containers, SIGTERM all RUNNING ones, wait up
+        #               to 5 s, then SIGKILL stragglers — mirrors `docker stop`.
+
+        server.server_close()
+        try:
+            os.unlink(SOCKET_PATH)
+        except FileNotFoundError:
+            pass
+        sys.exit(0)
+
+    return handler
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def main():
+    # TODO: accept --socket PATH via argparse to override SOCKET_PATH at runtime
+
+    server = UnixStreamServer(SOCKET_PATH, OrchestratorHandler)
+
+    signal.signal(signal.SIGINT,  _make_shutdown_handler(server))
+    signal.signal(signal.SIGTERM, _make_shutdown_handler(server))
+
+    # daemon=True: reaper must not keep the process alive after sys.exit()
+    reaper = threading.Thread(target=_run_reaper, args=(server,), daemon=True)
+    reaper.start()
+
+    print(f"[daemon] listening on {SOCKET_PATH}", file=sys.stderr)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
