@@ -32,6 +32,7 @@ import sys
 import threading
 import time
 import urllib.parse
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler
@@ -65,9 +66,14 @@ class Container:
 
     # Phase 3: log capture.  All three fields are always accessed while
     # holding log_cond to keep reads and writes consistent.
-    stdout_log: list[str]           = field(default_factory=list)
+    # deque(maxlen=1000) evicts the oldest line when full — bounded memory regardless
+    # of how much output the process produces.
+    stdout_log: deque               = field(default_factory=lambda: deque(maxlen=1000))
     log_cond:   threading.Condition = field(default_factory=threading.Condition)
     log_closed: bool                = False   # True once stdout pipe reaches EOF
+
+    # Working directory captured at launch time so exec can run in the same dir.
+    cwd: str | None = None
 
     # Phase 4: attach subscribers.  Each attached client gets one Queue[str|None].
     # _log_reader fans output into every queue; None is the EOF sentinel.
@@ -81,6 +87,7 @@ class Container:
             "cmd":        self.cmd,
             "state":      self.state.value,
             "pid":        self.pid,
+            "cwd":        self.cwd,
             "created_at": self.created_at.isoformat(),
             "started_at": self.started_at.isoformat() if self.started_at else None,
             "exited_at":  self.exited_at.isoformat()  if self.exited_at  else None,
@@ -133,11 +140,13 @@ def _launch(c: Container):
     Must be called while the registry lock is held.  fork() + exec() is
     O(μs) due to copy-on-write, so the hold time is negligible.
     """
+    c.cwd = os.getcwd()
     proc = subprocess.Popen(
         c.cmd,
-        stdin=subprocess.PIPE,     # writable so attach can forward client input
+        stdin=subprocess.PIPE,      # writable so attach can forward client input
         stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,  # merge stderr into stdout
+        stderr=subprocess.STDOUT,   # merge stderr into stdout
+        start_new_session=True,     # new process group so killpg reaches all descendants
     )
     c.proc        = proc
     c.pid         = proc.pid
@@ -393,13 +402,22 @@ class OrchestratorHandler(BaseHTTPRequestHandler):
         if was_paused:
             # A SIGSTOP'd process won't receive SIGTERM — it's frozen.  Send
             # SIGCONT first to unfreeze it so the normal termination flow works.
-            os.kill(proc.pid, signal.SIGCONT)
-        proc.terminate()  # SIGTERM
+            try:
+                os.killpg(proc.pid, signal.SIGCONT)
+            except ProcessLookupError:
+                pass
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
         try:
             proc.wait(timeout=5.0)
         except subprocess.TimeoutExpired:
-            proc.kill()   # SIGKILL — process ignored SIGTERM
-            proc.wait()   # reap to avoid zombie
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)  # process ignored SIGTERM
+            except ProcessLookupError:
+                pass
+            proc.wait()   # reap the leader to avoid zombie
 
         # Step 3: update state.  The reaper may have already transitioned to
         # EXITED if the process died between our terminate() call and wait().
@@ -436,10 +454,10 @@ class OrchestratorHandler(BaseHTTPRequestHandler):
             if c.state != State.RUNNING:
                 return 409, {"error": f"cannot pause: container is {c.state.value}"}
 
-            # SIGSTOP cannot be caught or ignored — it always freezes the process
-            # immediately.  Unlike Docker (which uses the cgroup freezer to also
-            # stop child processes), this only affects the direct process.
-            os.kill(c.pid, signal.SIGSTOP)
+            # SIGSTOP cannot be caught or ignored.  killpg sends it to the whole
+            # process group (set up by start_new_session=True in _launch) so
+            # child processes spawned by the container are frozen too.
+            os.killpg(c.pid, signal.SIGSTOP)
             c.state = State.PAUSED
             return 200, c.to_dict()
 
@@ -452,7 +470,7 @@ class OrchestratorHandler(BaseHTTPRequestHandler):
             if c.state != State.PAUSED:
                 return 409, {"error": f"cannot unpause: container is {c.state.value}"}
 
-            os.kill(c.pid, signal.SIGCONT)
+            os.killpg(c.pid, signal.SIGCONT)
             c.state = State.RUNNING
             return 200, c.to_dict()
 
@@ -632,6 +650,7 @@ class OrchestratorHandler(BaseHTTPRequestHandler):
                 return self._json(404, {"error": f"not found: {id_or_name}"})
             if c.state != State.RUNNING:
                 return self._json(409, {"error": f"container is {c.state.value}, not running"})
+            container_cwd = c.cwd  # snapshot before releasing the lock
 
         try:
             proc = subprocess.Popen(
@@ -639,6 +658,8 @@ class OrchestratorHandler(BaseHTTPRequestHandler):
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
+                cwd=container_cwd,        # run in the same directory as the container
+                start_new_session=True,   # own process group so signals don't bleed
             )
         except FileNotFoundError:
             return self._json(404, {"error": f"executable not found: {cmd[0]}"})
@@ -797,12 +818,12 @@ def _stop_all_containers(server: UnixStreamServer, timeout: float = 5.0):
 
     print(f"[daemon] stopping {len(active)} container(s)...", file=sys.stderr)
 
-    # Phase 1: send SIGTERM (unfreeze paused containers first)
+    # Phase 1: send SIGTERM to process groups (unfreeze paused containers first)
     for c, proc in active:
         try:
             if c.state == State.PAUSED:
-                os.kill(proc.pid, signal.SIGCONT)
-            proc.terminate()
+                os.killpg(proc.pid, signal.SIGCONT)
+            os.killpg(proc.pid, signal.SIGTERM)
         except ProcessLookupError:
             pass   # already gone — race with natural exit
 
@@ -823,7 +844,7 @@ def _stop_all_containers(server: UnixStreamServer, timeout: float = 5.0):
             print(f"[daemon] killing {c.id[:12]} ({c.name}) — did not stop in time",
                   file=sys.stderr)
             try:
-                proc.kill()
+                os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
             except ProcessLookupError:
                 pass

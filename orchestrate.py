@@ -366,7 +366,12 @@ def _upgrade_and_stream(method: str, path: str, body: dict | None = None):
             if sys.stdin.buffer in readable:
                 data = sys.stdin.buffer.read1(4096)
                 if not data:               # EOF / Ctrl-D
-                    stdin_open = False     # stop watching stdin, keep reading sock
+                    stdin_open = False
+                    # Signal the daemon that no more input is coming.  Without
+                    # this, the daemon's recv() never returns empty bytes, so
+                    # forward_input never closes proc.stdin, and commands like
+                    # `cat` wait forever for EOF instead of printing their output.
+                    sock.shutdown(socket.SHUT_WR)
                 else:
                     sock.sendall(data)
 
