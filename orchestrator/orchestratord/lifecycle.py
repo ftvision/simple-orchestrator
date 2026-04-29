@@ -9,41 +9,8 @@ from pathlib import Path
 
 from shared import State
 from orchestratord.models import Container, state
-from orchestratord.process import SHIM_STATE_BASE, tail_log
+from orchestratord.process import SHIM_STATE_BASE, tail_log, watch_exit_file
 
-
-def _collect_exit(c: Container):
-    """Mark container as exited and read the exit code from the exit file."""
-    exit_code = -1
-    if c.shim_dir:
-        try:
-            exit_code = int((c.shim_dir / "exit").read_text().strip())
-        except (FileNotFoundError, ValueError):
-            exit_code = c.proc.returncode if c.proc and c.proc.returncode is not None else -1
-    elif c.proc and c.proc.returncode is not None:
-        exit_code = c.proc.returncode
-
-    c.state     = State.EXITED
-    c.exit_code = exit_code
-    c.exited_at = datetime.now()
-    c.pid       = None
-
-
-async def _run_reaper():
-    """Detect containers whose process exited without an explicit stop call."""
-    while True:
-        await asyncio.sleep(0.5)
-        async with state.lock:
-            for c in state.containers.values():
-                if c.state != State.RUNNING:
-                    continue
-                # Freshly launched: shim process exited ⇒ container exited.
-                if c.proc is not None and c.proc.returncode is not None:
-                    _collect_exit(c)
-                # Recovered (no proc): check for exit file.
-                elif c.proc is None and c.shim_dir is not None:
-                    if (c.shim_dir / "exit").exists():
-                        _collect_exit(c)
 
 
 async def _recover_one(shim_dir: Path):
@@ -133,6 +100,7 @@ async def _recover_one(shim_dir: Path):
 
     if ctr_state == State.RUNNING:
         asyncio.create_task(tail_log(c))
+        asyncio.create_task(watch_exit_file(c))
 
     print(f"[daemon] recovered {container_id[:12]} ({c.name}) [{ctr_state.value}]",
           file=sys.stderr)
@@ -202,7 +170,5 @@ async def _stop_all_containers(timeout: float = 5.0):
 @asynccontextmanager
 async def lifespan(app):
     await _recover_containers()
-    reaper = asyncio.create_task(_run_reaper())
     yield
-    reaper.cancel()
     await _stop_all_containers()

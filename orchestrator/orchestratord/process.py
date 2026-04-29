@@ -12,6 +12,49 @@ SHIM_STATE_BASE = Path(os.environ.get("ORCHESTRATOR_SHIM_BASE", "/tmp/orchestrat
 SHIM_SCRIPT     = Path(__file__).parent / "shim.py"
 
 
+def _collect_exit(c: Container):
+    """Transition c to EXITED and read the exit code from the shim's exit file."""
+    exit_code = -1
+    if c.shim_dir:
+        try:
+            exit_code = int((c.shim_dir / "exit").read_text().strip())
+        except (FileNotFoundError, ValueError):
+            exit_code = c.proc.returncode if c.proc and c.proc.returncode is not None else -1
+    elif c.proc and c.proc.returncode is not None:
+        exit_code = c.proc.returncode
+    c.state     = State.EXITED
+    c.exit_code = exit_code
+    c.exited_at = datetime.now()
+    c.pid       = None
+
+
+async def _watch_shim(c: Container):
+    """
+    Wait for the shim process to exit (event-driven via asyncio child watcher),
+    then mark the container exited.  Replaces the polling reaper for freshly
+    launched containers.
+    """
+    await c.proc.wait()
+    async with state.lock:
+        if c.state in (State.RUNNING, State.PAUSED):
+            _collect_exit(c)
+
+
+async def watch_exit_file(c: Container):
+    """
+    Poll the exit file for containers recovered after a daemon restart.
+    Those shim processes are not children of the daemon, so waitpid can't
+    be used — file polling is the only option.
+    """
+    while True:
+        if c.shim_dir and (c.shim_dir / "exit").exists():
+            async with state.lock:
+                if c.state in (State.RUNNING, State.PAUSED):
+                    _collect_exit(c)
+            return
+        await asyncio.sleep(0.5)
+
+
 def persist_meta(c: Container):
     """
     Snapshot container metadata to disk.  Idempotent — call at create time
@@ -139,3 +182,4 @@ async def launch(c: Container):
     c.log_closed = False
 
     asyncio.create_task(tail_log(c))
+    asyncio.create_task(_watch_shim(c))

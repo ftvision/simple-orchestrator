@@ -8,7 +8,7 @@ trap stop_daemon EXIT
 start_daemon
 
 # --- run returns a 12-char ID ---
-ID=$($ORCHESTRATE run --name t-life -- bash -c 'echo hello; sleep 0.3; echo bye')
+ID=$($ORCHESTRATE run --name t-life -- bash -c 'echo hello; sleep 5; echo bye')
 [[ ${#ID} -eq 12 ]] && ok "run returns 12-char id" || fail "run id length: '${ID}'"
 
 # --- ps shows the container while running ---
