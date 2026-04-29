@@ -17,12 +17,67 @@ Lifecycle:
   8. Write exit code to the exit file; clean up shim.sock; exit.
 """
 
+import ctypes
 import os
+import signal
 import sys
 import socket
 import threading
 import subprocess
 from pathlib import Path
+
+# ---------------------------------------------------------------------------
+# Subreaper: adopt and reap orphaned grandchildren
+#
+# By default, when a process exits its orphaned children are re-parented to
+# PID 1 (init).  prctl(PR_SET_CHILD_SUBREAPER) makes THIS process the
+# re-parent target instead.  We set it at startup so that if the container
+# forks children that move to their own process groups (escaping killpg),
+# those processes still come back to us when the container exits rather than
+# leaking to init.  After proc.wait() we scan /proc for any that landed here
+# and SIGKILL them.
+# ---------------------------------------------------------------------------
+
+# ctypes gives us access to prctl(2), which Python's os module doesn't expose.
+# CDLL(None) loads the current process's C runtime (glibc on Linux) without
+# needing to locate the .so by name.
+_libc = ctypes.CDLL(None)
+
+# Linux prctl option number (from <sys/prctl.h>).
+_PR_SET_CHILD_SUBREAPER = 36
+
+
+def _become_subreaper():
+    # prctl(2): arg1=option, arg2=enable (1), remaining args unused (0).
+    _libc.prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
+
+
+def _kill_and_reap_children():
+    """Kill any grandchildren that re-parented to us after the container exited."""
+    mypid = os.getpid()
+    for entry in os.listdir('/proc'):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f'/proc/{entry}/status') as f:
+                for line in f:
+                    if line.startswith('PPid:'):
+                        if int(line.split()[1]) == mypid:
+                            try:
+                                os.kill(int(entry), signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                        break
+        except (FileNotFoundError, OSError):
+            pass
+    # Reap: SIGKILL takes effect almost immediately, drain the zombies
+    while True:
+        try:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+            if pid == 0:
+                break
+        except ChildProcessError:
+            break
 
 
 # ---------------------------------------------------------------------------
@@ -70,6 +125,11 @@ def main():
 
     state_dir.mkdir(parents=True, exist_ok=True)
 
+    # Make this process the re-parent target for any orphaned descendants so
+    # grandchildren that escape the container's process group still re-parent
+    # here (not to init) and can be reaped when the container exits.
+    _become_subreaper()
+
     # 1. Write shim.pid immediately so the daemon can verify we're alive.
     (state_dir / "shim.pid").write_text(str(os.getpid()))
 
@@ -100,8 +160,9 @@ def main():
     # 6. Accept loop in background thread (daemon is free as soon as pid appears).
     threading.Thread(target=_accept_loop, args=(srv, proc), daemon=True).start()
 
-    # 7. Wait for container to exit.
+    # 7. Wait for container to exit, then kill any re-parented grandchildren.
     rc = proc.wait()
+    _kill_and_reap_children()
 
     # 8. Flush log, write exit file, clean up socket, propagate exit code.
     log_file.flush()
