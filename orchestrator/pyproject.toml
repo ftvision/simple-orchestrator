@@ -18,7 +18,7 @@ dependencies = [
 
 [project.scripts]
 orchestrate  = "orchestrate:main"
-orchestratord = "orchestratord:main"
+orchestratord = "orchestratord.__main__:main"
 
 [tool.hatch.build.targets.wheel]
 # Both scripts live at the package root — no src/ layout.

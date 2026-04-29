@@ -321,6 +321,9 @@ async def _ws_stream(path: str, first_msg: dict | None = None):
                             None, sys.stdin.buffer.read1, 4096
                         )
                         if not data:
+                            # Notify the server that stdin is closed so it can
+                            # deliver EOF to the exec'd process and flush output.
+                            await ws.send(json.dumps({"stdin_eof": True}).encode())
                             break
                         await ws.send(data)
                 except Exception:
@@ -354,12 +357,25 @@ async def _ws_stream(path: str, first_msg: dict | None = None):
             done, pending = await asyncio.wait(
                 {send_task, recv_task}, return_when=asyncio.FIRST_COMPLETED
             )
-            for task in pending:
-                task.cancel()
+            if recv_task in done:
+                # Server closed — cancel stdin forwarding.
+                for task in pending:
+                    task.cancel()
+                    try:
+                        await task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+            else:
+                # Stdin EOF — wait for any remaining output the server sends
+                # before it closes the WebSocket (e.g. final output of `cat`).
                 try:
-                    await task
-                except (asyncio.CancelledError, Exception):
-                    pass
+                    await asyncio.wait_for(recv_task, timeout=10.0)
+                except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+                    recv_task.cancel()
+                    try:
+                        await recv_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
 
     except websockets.exceptions.ConnectionClosed as e:
         if e.code in (4004, 4009):
