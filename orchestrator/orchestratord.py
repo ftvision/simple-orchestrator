@@ -21,6 +21,7 @@ Key differences from the stdlib version:
 import asyncio
 import json
 import os
+import shutil
 import signal
 import sys
 from collections import deque
@@ -173,28 +174,35 @@ async def _tail_log(c: Container):
 # Process management
 # ---------------------------------------------------------------------------
 
-async def _launch(c: Container):
+def _persist_meta(c: Container):
     """
-    Start the shim process for container c, wait for the container to be
-    alive (pid file appears), then start the log-tailer task.
-    Must be called while state.lock is held.
+    Snapshot container metadata to disk.  Idempotent — call at create time
+    and again at launch time (to add cwd / started_at).
     """
-    c.cwd      = os.getcwd()
-    shim_dir   = SHIM_STATE_BASE / c.id
+    shim_dir = SHIM_STATE_BASE / c.id
     shim_dir.mkdir(parents=True, exist_ok=True)
     c.shim_dir = shim_dir
-
-    # Persist metadata so the daemon can reconstruct this container on recovery.
     (shim_dir / "meta.json").write_text(json.dumps({
         "id":         c.id,
         "name":       c.name,
         "cmd":        c.cmd,
         "cwd":        c.cwd,
         "created_at": c.created_at.isoformat(),
-        "started_at": datetime.now().isoformat(),
+        "started_at": c.started_at.isoformat() if c.started_at else None,
     }))
 
-    # Remove stale exit/pid files from a previous run of the same container id.
+
+async def _launch(c: Container):
+    """
+    Start the shim process for container c, wait for the container to be
+    alive (pid file appears), then start the log-tailer task.
+    Must be called while state.lock is held.
+    """
+    c.cwd        = os.getcwd()
+    c.started_at = datetime.now()
+    _persist_meta(c)   # update meta with cwd + started_at
+
+    # Remove stale files from a previous run of the same container id.
     for fname in ("exit", "pid", "shim.pid"):
         try:
             (shim_dir / fname).unlink()
@@ -224,7 +232,6 @@ async def _launch(c: Container):
 
     c.pid        = int(pid_path.read_text().strip())
     c.state      = State.RUNNING
-    c.started_at = datetime.now()
     c.exit_code  = None
     c.exited_at  = None
     c.log_closed = False
@@ -276,45 +283,73 @@ async def _run_reaper():
 
 async def _recover_one(shim_dir: Path):
     """Attempt to reconstruct one container from its shim directory."""
-    shim_pid_path = shim_dir / "shim.pid"
     meta_path     = shim_dir / "meta.json"
+    shim_pid_path = shim_dir / "shim.pid"
 
-    if not shim_pid_path.exists() or not meta_path.exists():
+    if not meta_path.exists():
         return
-
-    shim_pid = int(shim_pid_path.read_text().strip())
-    try:
-        os.kill(shim_pid, 0)   # signal 0: check liveness without sending a signal
-    except ProcessLookupError:
-        return   # shim dead; leave directory for log inspection
 
     meta = json.loads(meta_path.read_text())
     container_id = meta["id"]
 
     if container_id in state.containers:
-        return   # already loaded (shouldn't happen, but guard anyway)
+        return
 
+    # No shim.pid means the container was created but never started.
+    if not shim_pid_path.exists():
+        c = Container(
+            id=container_id,
+            name=meta["name"],
+            cmd=meta["cmd"],
+            state=State.CREATED,
+            created_at=datetime.fromisoformat(meta["created_at"]),
+            cwd=meta.get("cwd"),
+            shim_dir=shim_dir,
+        )
+        state.containers[container_id] = c
+        print(f"[daemon] recovered {container_id[:12]} ({c.name}) [created]",
+              file=sys.stderr)
+        return
+
+    shim_pid  = int(shim_pid_path.read_text().strip())
     exit_path = shim_dir / "exit"
     pid_path  = shim_dir / "pid"
+
+    shim_alive = False
+    try:
+        os.kill(shim_pid, 0)
+        shim_alive = True
+    except ProcessLookupError:
+        pass
 
     if exit_path.exists():
         try:
             exit_code = int(exit_path.read_text().strip())
         except ValueError:
             exit_code = -1
-        ctr_state  = State.EXITED
-        ctr_pid    = None
-        exited_at  = datetime.now()
-    else:
-        exit_code  = None
-        ctr_state  = State.RUNNING
-        exited_at  = None
-        ctr_pid    = None
+        ctr_state = State.EXITED
+        ctr_pid   = None
+        exited_at = datetime.now()
+    elif shim_alive:
+        ctr_state = State.RUNNING
+        exit_code = None
+        exited_at = None
+        ctr_pid   = None
         if pid_path.exists():
             try:
                 ctr_pid = int(pid_path.read_text().strip())
             except ValueError:
                 pass
+    else:
+        # Shim died without writing an exit file (OOM-kill, SIGKILL on shim, etc.)
+        ctr_state = State.EXITED
+        exit_code = -1
+        ctr_pid   = None
+        exited_at = datetime.now()
+
+    started_at = None
+    if meta.get("started_at"):
+        started_at = datetime.fromisoformat(meta["started_at"])
 
     c = Container(
         id=container_id,
@@ -323,7 +358,7 @@ async def _recover_one(shim_dir: Path):
         state=ctr_state,
         created_at=datetime.fromisoformat(meta["created_at"]),
         pid=ctr_pid,
-        started_at=datetime.fromisoformat(meta.get("started_at", meta["created_at"])),
+        started_at=started_at,
         exited_at=exited_at,
         exit_code=exit_code,
         cwd=meta.get("cwd"),
@@ -486,6 +521,7 @@ async def create(body: CreateBody):
             id=generate_id(), name=body.name, cmd=body.cmd,
             state=State.CREATED, created_at=datetime.now(),
         )
+        _persist_meta(c)
         state.containers[c.id] = c
         return _out(c)
 
@@ -499,6 +535,7 @@ async def run(body: CreateBody):
             id=generate_id(), name=body.name, cmd=body.cmd,
             state=State.CREATED, created_at=datetime.now(),
         )
+        _persist_meta(c)
         state.containers[c.id] = c
         await _launch(c)
         return _out(c)
@@ -601,7 +638,10 @@ async def rm(id: str):
         if c.state in (State.RUNNING, State.PAUSED):
             raise HTTPException(409, "stop the container before removing it")
         del state.containers[c.id]
-        return _out(c)
+    out = _out(c)
+    if c.shim_dir and c.shim_dir.exists():
+        shutil.rmtree(c.shim_dir, ignore_errors=True)
+    return out
 
 
 @app.post("/containers/{id}/pause")
