@@ -1,0 +1,25 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "orchestrator"
+version = "0.1.0"
+description = "Docker-like process orchestrator — async rewrite (FastAPI + Typer)"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.100.0",
+    "uvicorn[standard]>=0.23.0",
+    "pydantic>=2.0.0",
+    "httpx>=0.24.0",
+    "typer>=0.9.0",
+    "websockets>=11.0.0",
+]
+
+[project.scripts]
+orchestrate  = "orchestrate:main"
+orchestratord = "orchestratord:main"
+
+[tool.hatch.build.targets.wheel]
+# Both scripts live at the package root — no src/ layout.
+packages = ["."]
