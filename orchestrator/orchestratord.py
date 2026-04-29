@@ -11,12 +11,15 @@ Key differences from the stdlib version:
     attach and exec.
   - StreamingResponse with an async generator replaces chunked transfer for
     logs -f.
-  - asyncio.create_task replaces daemon threads for the reaper and log reader.
+  - asyncio.create_task replaces daemon threads for the reaper and log tailer.
   - Graceful shutdown lives in FastAPI's lifespan context instead of a
     SIGTERM signal handler.
+  - A shim process persists each container's stdout to disk so the daemon can
+    recover running containers after a crash/restart (see docs/shim-process.md).
 """
 
 import asyncio
+import json
 import os
 import signal
 import sys
@@ -24,13 +27,22 @@ from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Query, WebSocket
+from fastapi import FastAPI, HTTPException, WebSocket
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from shared import SOCKET_PATH, State, generate_id
+
+
+# ---------------------------------------------------------------------------
+# Shim configuration
+# ---------------------------------------------------------------------------
+
+SHIM_STATE_BASE = Path(os.environ.get("ORCHESTRATOR_SHIM_BASE", "/tmp/orchestrator-shims"))
+SHIM_SCRIPT     = Path(__file__).parent / "shim.py"
 
 
 # ---------------------------------------------------------------------------
@@ -44,12 +56,13 @@ class Container:
     cmd:        list[str]
     state:      State
     created_at: datetime
-    pid:        int | None                        = None
-    proc:       asyncio.subprocess.Process | None = None
+    pid:        int | None                        = None   # container PID
+    proc:       asyncio.subprocess.Process | None = None   # shim process
     started_at: datetime | None                   = None
     exited_at:  datetime | None                   = None
     exit_code:  int | None                        = None
     cwd:        str | None                        = None
+    shim_dir:   Path | None                       = None   # state directory
 
     stdout_log:   deque             = field(default_factory=lambda: deque(maxlen=1000))
     log_cond:     asyncio.Condition = field(default_factory=asyncio.Condition)
@@ -88,63 +101,157 @@ state = ServerState()
 
 
 # ---------------------------------------------------------------------------
-# Process management
+# Log tailer  (replaces _log_reader pipe drain)
 # ---------------------------------------------------------------------------
 
-async def _log_reader(c: Container, proc: asyncio.subprocess.Process):
+async def _tail_log(c: Container):
     """
-    Drain the process's stdout+stderr into c.stdout_log.
+    Tail c.shim_dir/log line by line, pushing to stdout_log and subscribers.
 
-    Runs as an asyncio Task (not a thread) — awaiting readline() yields
-    control back to the event loop while waiting for output.  When the pipe
-    closes (process exited), sets log_closed and notifies all waiters.
+    Runs as an asyncio Task.  Uses asyncio.to_thread for the blocking file
+    read so the event loop is never blocked on disk I/O.  Stops when the
+    container's exit file appears and no new data arrives.
     """
+    log_path  = c.shim_dir / "log"
+    exit_path = c.shim_dir / "exit"
+    buf    = b""
+    offset = 0
+
+    # Wait up to 5 s for the shim to create the log file.
+    for _ in range(50):
+        if log_path.exists():
+            break
+        await asyncio.sleep(0.1)
+
+    def _read_chunk() -> bytes:
+        nonlocal offset
+        try:
+            with open(log_path, "rb") as f:
+                f.seek(offset)
+                data = f.read(65536)
+            if data:
+                offset += len(data)
+            return data
+        except FileNotFoundError:
+            return b""
+
+    async def _push(text: str):
+        async with c.log_cond:
+            c.stdout_log.append(text)
+            c.log_cond.notify_all()
+            for q in c._attach_subs:
+                q.put_nowait(text)
+
     try:
         while True:
-            line = await proc.stdout.readline()
-            if not line:
+            chunk = await asyncio.to_thread(_read_chunk)
+
+            if chunk:
+                buf += chunk
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    await _push(line.decode(errors="replace"))
+
+            if not chunk and exit_path.exists():
+                # Flush any partial final line.
+                if buf:
+                    await _push(buf.decode(errors="replace"))
                 break
-            text = line.decode(errors="replace").rstrip("\n")
-            async with c.log_cond:
-                c.stdout_log.append(text)
-                c.log_cond.notify_all()
-                for q in c._attach_subs:
-                    q.put_nowait(text)   # unbounded queue; put_nowait never blocks
+
+            if not chunk:
+                await asyncio.sleep(0.05)
+
     finally:
         async with c.log_cond:
             c.log_closed = True
             c.log_cond.notify_all()
             for q in c._attach_subs:
-                q.put_nowait(None)   # EOF sentinel for every attached client
+                q.put_nowait(None)
 
+
+# ---------------------------------------------------------------------------
+# Process management
+# ---------------------------------------------------------------------------
 
 async def _launch(c: Container):
     """
-    Fork the managed process and start its log-reader task.
+    Start the shim process for container c, wait for the container to be
+    alive (pid file appears), then start the log-tailer task.
     Must be called while state.lock is held.
     """
-    c.cwd = os.getcwd()
+    c.cwd      = os.getcwd()
+    shim_dir   = SHIM_STATE_BASE / c.id
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    c.shim_dir = shim_dir
+
+    # Persist metadata so the daemon can reconstruct this container on recovery.
+    (shim_dir / "meta.json").write_text(json.dumps({
+        "id":         c.id,
+        "name":       c.name,
+        "cmd":        c.cmd,
+        "cwd":        c.cwd,
+        "created_at": c.created_at.isoformat(),
+        "started_at": datetime.now().isoformat(),
+    }))
+
+    # Remove stale exit/pid files from a previous run of the same container id.
+    for fname in ("exit", "pid", "shim.pid"):
+        try:
+            (shim_dir / fname).unlink()
+        except FileNotFoundError:
+            pass
+
     proc = await asyncio.create_subprocess_exec(
-        *c.cmd,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT,
-        start_new_session=True,   # own process group for killpg
+        sys.executable, str(SHIM_SCRIPT), c.id, str(shim_dir), c.cwd, *c.cmd,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+        start_new_session=True,
     )
-    c.proc       = proc
-    c.pid        = proc.pid
+    c.proc = proc
+
+    # Poll for the pid file (shim writes it once the container is alive).
+    pid_path = shim_dir / "pid"
+    for _ in range(100):     # up to 5 s
+        if pid_path.exists():
+            break
+        if proc.returncode is not None:
+            raise RuntimeError(f"shim exited prematurely (rc={proc.returncode})")
+        await asyncio.sleep(0.05)
+    else:
+        proc.kill()
+        raise RuntimeError("shim did not start container within 5 s")
+
+    c.pid        = int(pid_path.read_text().strip())
     c.state      = State.RUNNING
     c.started_at = datetime.now()
     c.exit_code  = None
     c.exited_at  = None
     c.log_closed = False
 
-    asyncio.create_task(_log_reader(c, proc))
+    asyncio.create_task(_tail_log(c))
 
 
 # ---------------------------------------------------------------------------
 # Reaper
 # ---------------------------------------------------------------------------
+
+def _collect_exit(c: Container):
+    """Mark container as exited and read the exit code from the exit file."""
+    exit_code = -1
+    if c.shim_dir:
+        try:
+            exit_code = int((c.shim_dir / "exit").read_text().strip())
+        except (FileNotFoundError, ValueError):
+            exit_code = c.proc.returncode if c.proc and c.proc.returncode is not None else -1
+    elif c.proc and c.proc.returncode is not None:
+        exit_code = c.proc.returncode
+
+    c.state     = State.EXITED
+    c.exit_code = exit_code
+    c.exited_at = datetime.now()
+    c.pid       = None
+
 
 async def _run_reaper():
     """Detect containers whose process exited without an explicit stop call."""
@@ -152,13 +259,96 @@ async def _run_reaper():
         await asyncio.sleep(0.5)
         async with state.lock:
             for c in state.containers.values():
-                if c.state == State.RUNNING and c.proc is not None:
-                    rc = c.proc.returncode   # None if still running
-                    if rc is not None:
-                        c.state     = State.EXITED
-                        c.exit_code = rc
-                        c.exited_at = datetime.now()
-                        c.pid       = None
+                if c.state != State.RUNNING:
+                    continue
+                # Freshly launched: shim process exited ⇒ container exited.
+                if c.proc is not None and c.proc.returncode is not None:
+                    _collect_exit(c)
+                # Recovered (no proc): check for exit file.
+                elif c.proc is None and c.shim_dir is not None:
+                    if (c.shim_dir / "exit").exists():
+                        _collect_exit(c)
+
+
+# ---------------------------------------------------------------------------
+# Startup recovery
+# ---------------------------------------------------------------------------
+
+async def _recover_one(shim_dir: Path):
+    """Attempt to reconstruct one container from its shim directory."""
+    shim_pid_path = shim_dir / "shim.pid"
+    meta_path     = shim_dir / "meta.json"
+
+    if not shim_pid_path.exists() or not meta_path.exists():
+        return
+
+    shim_pid = int(shim_pid_path.read_text().strip())
+    try:
+        os.kill(shim_pid, 0)   # signal 0: check liveness without sending a signal
+    except ProcessLookupError:
+        return   # shim dead; leave directory for log inspection
+
+    meta = json.loads(meta_path.read_text())
+    container_id = meta["id"]
+
+    if container_id in state.containers:
+        return   # already loaded (shouldn't happen, but guard anyway)
+
+    exit_path = shim_dir / "exit"
+    pid_path  = shim_dir / "pid"
+
+    if exit_path.exists():
+        try:
+            exit_code = int(exit_path.read_text().strip())
+        except ValueError:
+            exit_code = -1
+        ctr_state  = State.EXITED
+        ctr_pid    = None
+        exited_at  = datetime.now()
+    else:
+        exit_code  = None
+        ctr_state  = State.RUNNING
+        exited_at  = None
+        ctr_pid    = None
+        if pid_path.exists():
+            try:
+                ctr_pid = int(pid_path.read_text().strip())
+            except ValueError:
+                pass
+
+    c = Container(
+        id=container_id,
+        name=meta["name"],
+        cmd=meta["cmd"],
+        state=ctr_state,
+        created_at=datetime.fromisoformat(meta["created_at"]),
+        pid=ctr_pid,
+        started_at=datetime.fromisoformat(meta.get("started_at", meta["created_at"])),
+        exited_at=exited_at,
+        exit_code=exit_code,
+        cwd=meta.get("cwd"),
+        shim_dir=shim_dir,
+    )
+    state.containers[container_id] = c
+
+    if ctr_state == State.RUNNING:
+        asyncio.create_task(_tail_log(c))
+
+    print(f"[daemon] recovered {container_id[:12]} ({c.name}) [{ctr_state.value}]",
+          file=sys.stderr)
+
+
+async def _recover_containers():
+    """Scan SHIM_STATE_BASE and rebuild containers from live shim directories."""
+    if not SHIM_STATE_BASE.exists():
+        return
+    for entry in SHIM_STATE_BASE.iterdir():
+        if not entry.is_dir():
+            continue
+        try:
+            await _recover_one(entry)
+        except Exception as e:
+            print(f"[daemon] recovery failed for {entry.name}: {e}", file=sys.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -169,8 +359,8 @@ async def _stop_all_containers(timeout: float = 5.0):
     """SIGTERM every running/paused container; SIGKILL stragglers after timeout."""
     async with state.lock:
         active = [
-            (c, c.proc) for c in state.containers.values()
-            if c.state in (State.RUNNING, State.PAUSED) and c.proc is not None
+            c for c in state.containers.values()
+            if c.state in (State.RUNNING, State.PAUSED) and c.pid is not None
         ]
 
     if not active:
@@ -178,31 +368,41 @@ async def _stop_all_containers(timeout: float = 5.0):
 
     print(f"[daemon] stopping {len(active)} container(s)...", file=sys.stderr)
 
-    for c, proc in active:
+    for c in active:
         try:
             if c.state == State.PAUSED:
-                os.killpg(proc.pid, signal.SIGCONT)
-            os.killpg(proc.pid, signal.SIGTERM)
+                os.killpg(c.pid, signal.SIGCONT)
+            os.killpg(c.pid, signal.SIGTERM)
         except ProcessLookupError:
             pass
 
-    # Wait for all concurrently — much faster than sequential waits
-    async def _wait(proc):
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=timeout)
-        except asyncio.TimeoutError:
-            pass
-
-    await asyncio.gather(*[_wait(proc) for _, proc in active], return_exceptions=True)
-
-    for c, proc in active:
-        if proc.returncode is None:
-            print(f"[daemon] killing {c.id} ({c.name})", file=sys.stderr)
+    async def _wait_one(c: Container):
+        if c.proc is not None:
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-                await proc.wait()
-            except (ProcessLookupError, OSError):
+                await asyncio.wait_for(c.proc.wait(), timeout=timeout)
+                return
+            except asyncio.TimeoutError:
                 pass
+        else:
+            # Recovered container: poll exit file.
+            deadline = asyncio.get_event_loop().time() + timeout
+            while asyncio.get_event_loop().time() < deadline:
+                if c.shim_dir and (c.shim_dir / "exit").exists():
+                    return
+                await asyncio.sleep(0.1)
+
+        # Timeout: SIGKILL.
+        try:
+            os.killpg(c.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        if c.proc is not None:
+            try:
+                await asyncio.wait_for(c.proc.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                pass
+
+    await asyncio.gather(*[_wait_one(c) for c in active], return_exceptions=True)
 
 
 # ---------------------------------------------------------------------------
@@ -211,6 +411,7 @@ async def _stop_all_containers(timeout: float = 5.0):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    await _recover_containers()
     reaper = asyncio.create_task(_run_reaper())
     yield
     reaper.cancel()
@@ -317,41 +518,75 @@ async def start(id: str):
 
 @app.post("/containers/{id}/stop")
 async def stop(id: str):
-    # Validate and grab proc outside the slow wait — don't hold the lock
-    # while waiting up to 5 s for the process to exit.
+    # Grab what we need before releasing the lock — don't hold it during the wait.
     async with state.lock:
         c = _resolve(id)
         if c is None:
             raise HTTPException(404, f"not found: {id}")
         if c.state not in (State.RUNNING, State.PAUSED):
             raise HTTPException(409, f"container is {c.state.value}, not stoppable")
-        was_paused = c.state == State.PAUSED
-        proc = c.proc
+        was_paused    = c.state == State.PAUSED
+        container_pid = c.pid
+        shim_proc     = c.proc
+        shim_dir      = c.shim_dir
 
     if was_paused:
         try:
-            os.killpg(proc.pid, signal.SIGCONT)
+            os.killpg(container_pid, signal.SIGCONT)
         except ProcessLookupError:
             pass
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
+        os.killpg(container_pid, signal.SIGTERM)
     except ProcessLookupError:
         pass
-    try:
-        await asyncio.wait_for(proc.wait(), timeout=5.0)
-    except asyncio.TimeoutError:
+
+    # Wait up to 5 s for the shim to report exit.
+    exited = False
+    if shim_proc is not None:
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            await asyncio.wait_for(shim_proc.wait(), timeout=5.0)
+            exited = True
+        except asyncio.TimeoutError:
+            pass
+    if not exited and shim_dir is not None:
+        for _ in range(50):
+            if (shim_dir / "exit").exists():
+                exited = True
+                break
+            await asyncio.sleep(0.1)
+
+    if not exited:
+        try:
+            os.killpg(container_pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        await proc.wait()
+        if shim_proc is not None:
+            try:
+                await asyncio.wait_for(shim_proc.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                pass
+        elif shim_dir is not None:
+            for _ in range(20):
+                if (shim_dir / "exit").exists():
+                    break
+                await asyncio.sleep(0.1)
+
+    # Read exit code from the exit file written by the shim.
+    exit_code = -1
+    if shim_dir is not None:
+        try:
+            exit_code = int((shim_dir / "exit").read_text().strip())
+        except (FileNotFoundError, ValueError):
+            pass
+    if exit_code == -1 and shim_proc is not None and shim_proc.returncode is not None:
+        exit_code = shim_proc.returncode
 
     async with state.lock:
         c = _resolve(id)
         if c is None:
             raise HTTPException(404, "container disappeared during stop")
         c.state     = State.EXITED
-        c.exit_code = proc.returncode
+        c.exit_code = exit_code
         c.exited_at = datetime.now()
         c.pid       = None
         return _out(c)
@@ -415,9 +650,6 @@ async def logs(id: str, follow: bool = False):
         try:
             while True:
                 async with c.log_cond:
-                    # wait_for releases the lock while sleeping and reacquires
-                    # when the predicate becomes True — same semantics as the
-                    # threading.Condition version but cooperative.
                     await c.log_cond.wait_for(
                         lambda: len(c.stdout_log) > sent or c.log_closed
                     )
@@ -429,13 +661,13 @@ async def logs(id: str, follow: bool = False):
                 if done:
                     break
         except (GeneratorExit, asyncio.CancelledError):
-            pass   # client disconnected
+            pass
 
     return StreamingResponse(_stream(), media_type="text/plain")
 
 
 # ---------------------------------------------------------------------------
-# Routes — WebSocket (replaces HTTP 101 upgrade)
+# Routes — WebSocket (attach and exec)
 # ---------------------------------------------------------------------------
 
 @app.websocket("/containers/{id}/attach")
@@ -444,8 +676,9 @@ async def attach(websocket: WebSocket, id: str):
     Bridge the client's stdin/stdout to a running container's stdio.
 
     Output is delivered via the _attach_subs fan-out queue so this handler
-    never races with _log_reader over proc.stdout.  The container keeps
-    running when the client disconnects — reconnect with another attach.
+    never races with _tail_log over the log file.  Stdin is forwarded by
+    opening a connection to the shim's Unix socket; the shim relays bytes to
+    proc.stdin.  The container keeps running when the client disconnects.
     """
     await websocket.accept()
 
@@ -459,21 +692,31 @@ async def attach(websocket: WebSocket, id: str):
             await websocket.send_json({"error": f"container is {c.state.value}, not running"})
             await websocket.close(4009)
             return
+        shim_dir = c.shim_dir
 
     sub = asyncio.Queue()
     async with c.log_cond:
         c._attach_subs.append(sub)
 
     async def forward_input():
+        writer = None
         try:
+            if shim_dir is not None:
+                _, writer = await asyncio.open_unix_connection(str(shim_dir / "shim.sock"))
             async for data in websocket.iter_bytes():
-                if c.proc and c.proc.stdin:
-                    c.proc.stdin.write(data)
-                    await c.proc.stdin.drain()
+                if writer is not None:
+                    writer.write(data)
+                    await writer.drain()
         except Exception:
             pass
         finally:
-            sub.put_nowait(None)   # unblock forward_output if client disconnects
+            if writer is not None:
+                try:
+                    writer.close()
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+            sub.put_nowait(None)
 
     async def forward_output():
         try:
@@ -627,7 +870,6 @@ def main():
                         help=f"Unix socket path (default: {SOCKET_PATH})")
     args = parser.parse_args()
 
-    # Remove a stale socket file so uvicorn's bind succeeds after a crash.
     try:
         os.unlink(args.socket)
     except FileNotFoundError:
